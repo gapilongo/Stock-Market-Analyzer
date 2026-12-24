@@ -24,10 +24,14 @@ def load_stock_data(ticker: str, start_date: datetime, end_date: datetime) -> pd
         return pd.DataFrame()
 
 def get_stock_history(ticker, start_date, end_date):
-    return yf.Ticker(ticker).history(start=start_date, end=end_date)
+    try:
+        return yf.Ticker(ticker).history(start=start_date, end=end_date)
+    except Exception as e:
+        logging.error(f"yfinance error for {ticker}: {e}")
+        return pd.DataFrame()
 
 def validate_stock_data(data: pd.DataFrame, ticker: str) -> bool:
-    if data.empty:
+    if data.empty or data['Close'].isna().all():
         st.error(f"No data found for {ticker}. Please check the ticker symbol and date range.")
         return False
     return True
@@ -45,14 +49,23 @@ def calculate_rsi(data: pd.DataFrame, period: int = 14) -> pd.DataFrame:
     delta = data['Close'].diff()
     gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
     loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
-    rs = gain / loss
+    # loss divice zero bugging
+    rs = gain / loss.replace(0, float('nan'))
     data['RSI'] = MAX_RSI_VALUE - (MAX_RSI_VALUE / (BASE_RS + rs))
+    data["RSI"] = data["RSI"].fillna(MAX_RSI_VALUE)
     return data
 
 def sma_crossover_strategy(data: pd.DataFrame) -> pd.DataFrame:
     data = data.copy()
-    data['Signal'] = 0
-    data['Signal'][20:] = (data['SMA_20'][20:] > data['SMA_50'][20:]).astype(int)
+    if len(data) < 50:
+        for col in ['Signal', 'Position', 'Market Return', 'Strategy Return',
+                    'Cumulative Market Return', 'Cumulative Strategy Return']:
+            data[col] = 0
+        return data
+
+    data['Signal'] = (data['SMA_20'] > data['SMA_50']).astype(int)
+    data.iloc[:20, data.columns.get_loc('Signal')] = 0
+
     data['Position'] = data['Signal'].diff()
     data['Market Return'] = data['Close'].pct_change()
     data['Strategy Return'] = data['Market Return'] * data['Signal'].shift(1)
@@ -94,8 +107,13 @@ def fetch_crypto_data(crypto_id, days=90):
     url = f"https://api.coingecko.com/api/v3/coins/{crypto_id}/market_chart"
     params = {"vs_currency": "usd", "days": days, "interval": "daily"}
     try:
-        response = rq.get(url, params=params)
+        response = rq.get(url, params=params, timeout=10)
+        response.raise_for_status()
         data = response.json()
+        if "prices" not in data:
+            error_msg = data.get("error", "Unexpected response")
+            st.error(f"API Error: {error_msg}")
+            return pd.DataFrame()
         prices = data["prices"]
         df = pd.DataFrame(prices, columns=["Timestamp", "Close"])
         df["Date"] = pd.to_datetime(df["Timestamp"], unit="ms")
@@ -138,6 +156,15 @@ def main():
         crypto_days = st.sidebar.slider("Days of historical data", min_value=30, max_value=365, value=180)
 
     if st.sidebar.button("Analyze"):
+
+        if data_type == "Stocks":
+            if not tickers:
+                st.warning("Please enter at least one ticker symbol")
+                return
+            if start_date >= end_date:
+                st.error("Start date must be before end date")
+                return
+            
         ticker_data = {}
 
         if data_type == "Stocks":
@@ -176,6 +203,10 @@ def main():
                     'RSI': '{:.2f}'
                 }))
 
+                if data['Close'].dropna().empty:
+                    st.warning(f"{name} has no valid close price data.")
+                    continue
+
                 last_close = data['Close'].iloc[-1]
                 sma_20 = data['SMA_20'].iloc[-1]
                 sma_50 = data['SMA_50'].iloc[-1]
@@ -197,7 +228,7 @@ def main():
 
                 final_strategy_return = data['Cumulative Strategy Return'].iloc[-1] * 100
                 final_market_return = data['Cumulative Market Return'].iloc[-1] * 100
-                num_trades = data['Position'].abs().sum() if 'Position' in data.columns else "N/A"
+                num_trades = data['Position'].fillna(0).abs().sum() if 'Position' in data.columns else "N/A"
 
                 st.write(f"**{name} SMA Crossover Strategy Performance:**")
                 st.write(f"- Total Strategy Return: {final_strategy_return:.2f}%")
